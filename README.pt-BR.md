@@ -36,9 +36,10 @@
 4. [Resultados e limitações](#4-resultados-e-limitações)
 5. [Tutorial](#5-tutorial)
 6. [Calibração](#6-calibração)
-7. [Perguntas frequentes e solução de problemas](#7-perguntas-frequentes-e-solução-de-problemas)
-8. [Estrutura do repositório, testes e como contribuir](#8-estrutura-do-repositório-testes-e-como-contribuir)
-9. [Dataset, créditos, citação e licença](#9-dataset-créditos-citação-e-licença)
+7. [Hospedagem (Render)](#7-hospedagem-render)
+8. [Perguntas frequentes e solução de problemas](#8-perguntas-frequentes-e-solução-de-problemas)
+9. [Estrutura do repositório, testes e como contribuir](#9-estrutura-do-repositório-testes-e-como-contribuir)
+10. [Dataset, créditos, citação e licença](#10-dataset-créditos-citação-e-licença)
 
 ---
 
@@ -94,6 +95,7 @@ flowchart LR
 | **Arquivo / Dataset** | WAV/FLAC/OGG local ou EGFxSet | Nenhum (apenas PC) | **Referência** (87,0% Top-1 / 90,4% Decidido no EGFxSet) | Recomendado e testado |
 | **Ao vivo — Interface USB Hi-Z** | Guitarra → cabo P10 → interface USB Hi-Z → navegador do PC | Interface USB (Hi-Z) | **Melhor opção ao vivo** (sinal elétrico limpo e direto) | **Recomendado** |
 | **Ao vivo — Microfone do celular (LAN)** | Guitarra → ar da sala → microfone do celular → Wi-Fi (HTTPS) → PC | Celular + mesmo Wi-Fi | **Substancialmente menor** (não medida; eco + filtros do celular) | ![Experimental](https://img.shields.io/badge/Modo-Experimental-orange) |
+| **Link hospedado (Render)** | Navegador (Web Audio) → HTTPS / WSS → servidor Docker (`NOTESID_HOSTED=1`) | Apenas navegador (link com senha) | Depende da entrada (USB Hi-Z melhor; mic menor) | Pronto para Render (Docker testado localmente) |
 
 > [!WARNING]
 > **Usar o microfone do celular prejudica o sistema e diminui bastante a acertividade.** O NotesId foi projetado e avaliado com **sinal elétrico limpo e direto** do captador da guitarra. Captar som pelo ar com microfone de celular adiciona eco da sala, ruído ambiente e filtros automáticos de voz que borram os pequenos deslocamentos dos parciais usados para medir a inarmonicidade $B$. Veja a [Seção 5.5](#55-usar-o-celular-como-microfone-experimental) para detalhes e limitações.
@@ -310,7 +312,7 @@ flowchart LR
 ```
 
 > [!IMPORTANT]
-> **Processamento 100% local e privado:** Todo o áudio da sua guitarra é analisado exclusivamente no seu computador (`localhost:8000`). **Nenhum som é enviado para a internet.**
+> **Processamento 100% local e privado (modo local):** Ao rodar localmente (`localhost:8000`), todo o áudio da sua guitarra é analisado exclusivamente no seu computador e **nunca sai da sua máquina**. *(No [Modo Hospedado](#7-hospedagem-render), o áudio é enviado por HTTPS/WSS ao servidor hospedado para análise e nunca é armazenado.)*
 
 #### O que você precisa
 
@@ -642,7 +644,52 @@ O NotesId oferece **5 formas de calibração**. Escolha a ideal para o seu caso:
 
 ---
 
-## 7. Perguntas frequentes e solução de problemas
+## 7. Hospedagem (Render)
+
+Quer compartilhar o NotesId com um colega sem experiência técnica para que ele teste apenas abrindo um link no Chrome? O NotesId inclui o **Modo Hospedado (`NOTESID_HOSTED=1`)**, um `Dockerfile` e um Blueprint [`render.yaml`](render.yaml) prontos para o **plano gratuito do Render** (sem terminal nem instalação para o colega).
+
+<p align="center">
+  <a href="https://render.com/deploy?repo=https://github.com/lucasrech/NotesId">
+    <img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" />
+  </a>
+</p>
+
+> [!NOTE]
+> **O que foi testado vs. não testado:** A imagem Docker, a tela de senha, o limite de tentativas, os perfis no `localStorage`, o aviso de privacidade, a mensagem de servidor acordando, a captura ao vivo via WebSocket e o desempenho sob os limites do Render Free (`512 MB RAM`, `0,1 CPU`: pico ~118–203 MB de RAM, ~562 ms/nota) foram testados localmente com Docker e Playwright. **O deploy real na nuvem do Render não foi executado a partir deste ambiente** — valide a URL pública e o religamento (*cold start*) após criar o Blueprint na sua conta.
+
+### 7.1 Publicar no Render (passo a passo para quem hospeda)
+
+1. **Passo 1 de 6 — Abra o Blueprint:** Clique no botão **Deploy to Render** acima (ou, no painel do Render, clique em **New → Blueprint** e conecte `https://github.com/lucasrech/NotesId`).
+2. **Passo 2 de 6 — Revise o Blueprint:** O Render lê automaticamente o [`render.yaml`](render.yaml) (`runtime: docker`, `plan: free`, `region: virginia` — região do Render mais próxima do Brasil — `healthCheckPath: /healthz`, `NOTESID_HOSTED=1` e `NOTESID_SECRET` gerada automaticamente).
+3. **Passo 3 de 6 — Defina `NOTESID_PASSWORD`:** Como `NOTESID_PASSWORD` está marcada com `sync: false` (nunca salva no Git), o Render pedirá que você digite uma senha compartilhada forte no painel antes do deploy. *(Se ficar vazia, o NotesId recusa iniciar de propósito.)*
+4. **Passo 4 de 6 — Aguarde o primeiro deploy:** O Render constrói a imagem Docker e verifica `/healthz`. Espere até o status aparecer como **Live**.
+5. **Passo 5 de 6 — Copie a URL pública HTTPS:** O Render gera automaticamente um link `https://<seu-servico>.onrender.com` (o [proxy reverso](docs/GLOSSARY.pt-BR.md#proxy-reverso-proxy-https) do Render cuida do HTTPS e do `wss://` — **não** use `--https` autoassinado no Render).
+6. **Passo 6 de 6 — Compartilhe em privado:** Envie o link e a senha em privado para o seu colega.
+
+### 7.2 Como o colega usa o link
+
+<p align="center">
+  <img src="docs/images/hosted-login.png" alt="Tela de login por senha do NotesId no modo hospedado" width="420" />
+  &nbsp;&nbsp;
+  <img src="docs/images/hosted-privacy-banner.png" alt="Aviso de privacidade e armazenamento de perfil no navegador no modo hospedado" width="460" />
+</p>
+<p align="center"><em>Telas do modo hospedado capturadas no Chromium contra o contêiner Docker local. À esquerda: login por senha. À direita: aviso de privacidade, selo de perfil salvo no navegador com botão Exportar e navegador de dataset oculto.</em></p>
+
+1. Abra o link `https://...onrender.com` no **Google Chrome ou Microsoft Edge** (se o servidor gratuito estava dormindo, aguarde ~1 minuto enquanto ele acorda; o app exibe *"Acordando o servidor… isso pode levar cerca de 1 minuto"* e tenta de novo automaticamente).
+2. Digite a senha compartilhada e clique em **Entrar**.
+3. Alterne para **Ao vivo (placa de captura)**, clique em **Atualizar**, permita o microfone e escolha a entrada de áudio (interface USB Hi-Z recomendada).
+4. Execute o **⚡ Auto Tuning** (Capítulo 6) para calibrar a guitarra dele. Como o servidor é [sem estado](docs/GLOSSARY.pt-BR.md#servidor-sem-estado-stateless), o perfil fica salvo **apenas no navegador dele (`localStorage`)** — clique em **Exportar perfil** para guardar um backup em JSON.
+
+### 7.3 Plano gratuito, acertividade e segurança
+
+- **Desligamento por inatividade no plano gratuito:** serviços web gratuitos no Render desligam após **~15 minutos sem uso**, e o primeiro acesso depois disso leva **~1 minuto** para religar. Se quiser o servidor sempre ligado sem espera, troque para um plano pago do Render (veja os planos atuais em [render.com/pricing](https://render.com/pricing)) ou suba o mesmo `Dockerfile` em outro provedor. Referência técnica completa (variáveis, limites e medições em Docker): [`docs/deploy-render.md`](docs/deploy-render.md).
+- **Privacidade do áudio:** no modo hospedado, o áudio capturado é enviado via HTTPS/WSS criptografado para o servidor fazer a análise e **nunca é salvo em disco nem em logs**. Porém, provedores de hospedagem costumam registrar logs de acesso HTTP (horário, IP, código de resposta).
+- **Segurança da senha compartilhada:** o modo hospedado usa uma única senha compartilhada (não há contas individuais). **Nunca** divulgue a senha publicamente e troque `NOTESID_PASSWORD` no painel do Render sempre que quiser revogar o acesso.
+- **Aviso honesto sobre acertividade:** o NotesId foi projetado e avaliado com **sinal elétrico direto da guitarra (interface USB Hi-Z)**. Usar microfone de notebook ou celular pelo link hospedado **reduz bastante a acertividade** — veja a [Seção 5.5](#55-usar-o-celular-como-microfone-experimental) para entender os motivos e dicas para reduzir perdas.
+
+---
+
+## 8. Perguntas frequentes e solução de problemas
 
 - **Status continua "Parado" ou medidor não mexe?** Recarregue com `Ctrl+F5` para limpar o cache do JS, ou abra `http://localhost:8000/?debug=1` para ver o estado do `AudioContext`, taxa real e eventos do WebSocket em tempo real.
 - **Microfone bloqueado no tablet/celular ou por IP da rede?** Navegadores só liberam `getUserMedia` e `AudioWorklet` em `localhost` ou `HTTPS`. Inicie o servidor com `uv run guitar-string-identifier --host 0.0.0.0 --https` e abra `https://<ip-do-seu-pc>:8000` (veja a [Seção 5.5](#55-usar-o-celular-como-microfone-experimental)).
@@ -658,12 +705,15 @@ O NotesId oferece **5 formas de calibração**. Escolha a ideal para o seu caso:
 
 ---
 
-## 8. Estrutura do repositório, testes e como contribuir
+## 9. Estrutura do repositório, testes e como contribuir
 
 ```text
+├── Dockerfile                      # Contêiner Python 3.12 slim de produção (não-root, hospedado)
+├── render.yaml                     # Blueprint do Render (Docker, plano free, /healthz, envVars)
 ├── configs/profiles/egfxset.yaml   # Perfil Stratocaster padrão (calibrado nas casas 0 e 12)
 ├── docs/                           # Documentação técnica, glossário, avaliação e imagens
 │   ├── GLOSSARY.pt-BR.md / GLOSSARY.md
+│   ├── deploy-render.md            # Variáveis, limites e medições em Docker do modo hospedado
 │   ├── physics.md                  # Física da corda rígida e B(casa) = B0 * 2^(casa/6)
 │   ├── architecture.md             # Interfaces, módulos e captura Web Audio
 │   ├── auto_tuning.md              # Heurísticas do Auto Tuning e protocolo REST/WebSocket
@@ -691,7 +741,7 @@ Contribuições são bem-vindas — veja [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ---
 
-## 9. Dataset, créditos, citação e licença
+## 10. Dataset, créditos, citação e licença
 
 - **Dataset:** **EGFxSet** — Zenodo registro 7044411 ([https://zenodo.org/record/7044411](https://zenodo.org/record/7044411)) | Site: [https://egfxset.github.io](https://egfxset.github.io).
 - **Citação:** Pedroza, H., Meza, G., & Roman, I. R. (2022). *EGFxSet: Electric guitar tones processed through real effects of distortion, modulation, delay and reverb*. Zenodo. DOI: `10.5281/zenodo.7044411`.

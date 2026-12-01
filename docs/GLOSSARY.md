@@ -113,3 +113,11 @@ A digital TLS certificate generated locally by your own computer instead of bein
 ### Firewall
 A security guard built into Windows (Windows Defender Firewall) and Ubuntu (`ufw`) that blocks unsolicited incoming network connections by default.
 - To let your phone reach NotesId on port `8000`, you temporarily allow incoming connections on port `8000` for your **Private / local network** only, and you can remove that rule once you finish testing.
+
+### Reverse Proxy (HTTPS Proxy)
+A server managed by a hosting provider (such as Render) that sits in front of your application, handles public **HTTPS / TLS encryption** automatically, and forwards requests over an internal connection to the app container.
+- In NotesId's hosted mode (`NOTESID_HOSTED=1`), Render's reverse proxy provides a trusted public HTTPS certificate, so the app does not need a self-signed certificate.
+
+### Stateless Server
+A server that does **not** save user files or settings on its own disk.
+- On Render's free tier, the server disk is temporary and wiped on restart. In NotesId's hosted mode, your guitar profiles are stored in **your own browser (`localStorage`)** and sent along with each analysis, so two people using the same hosted link never overwrite each other's profiles.

@@ -113,3 +113,11 @@ Um certificado digital TLS gerado localmente pelo seu próprio computador, em ve
 ### Firewall
 Uma barreira de segurança embutida no Windows (Firewall do Windows Defender) e no Ubuntu (`ufw`) que bloqueia, por padrão, conexões recebidas da rede.
 - Para que o celular consiga alcançar o NotesId na porta `8000`, você libera temporariamente a entrada na porta `8000` apenas na sua **rede Privada / local**, e pode remover a regra assim que terminar o teste.
+
+### Proxy reverso (proxy HTTPS)
+Um servidor gerenciado pelo provedor de hospedagem (como o Render) que fica na frente do aplicativo, cuida automaticamente da criptografia **HTTPS / TLS** pública e encaminha as requisições internamente para o contêiner do app.
+- No modo hospedado do NotesId (`NOTESID_HOSTED=1`), o proxy reverso do Render fornece um certificado HTTPS público confiável, dispensando o certificado autoassinado.
+
+### Servidor sem estado (*stateless*)
+Um servidor que **não** grava arquivos nem configurações de usuários no próprio disco.
+- No plano gratuito do Render, o disco do servidor é temporário e apagado ao reiniciar. No modo hospedado do NotesId, os seus perfis de guitarra ficam salvos no **seu próprio navegador (`localStorage`)** e são enviados a cada análise, garantindo que duas pessoas usando o mesmo link não interfiram nos perfis uma da outra.
