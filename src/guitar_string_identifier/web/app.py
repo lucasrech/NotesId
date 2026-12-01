@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import io
 import json
 import math
@@ -25,7 +26,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -44,12 +45,26 @@ from guitar_string_identifier.core.music import (
 from guitar_string_identifier.core.pipeline import GuitarIdentifierPipeline
 from guitar_string_identifier.core.types import Note, Result
 from guitar_string_identifier.profiles.schema import GuitarProfile
-from guitar_string_identifier.profiles.store import ProfileStore
+from guitar_string_identifier.profiles.store import (
+    AbstractProfileStore,
+    ClientProfileStore,
+    DiskProfileStore,
+    validate_client_profile,
+)
 from guitar_string_identifier.sources.dataset_source import (
     EGFxSetLabelProvider,
     list_egfxset_files,
 )
 from guitar_string_identifier.sources.file_source import FileAudioSource
+from guitar_string_identifier.web.hosted import (
+    SESSION_COOKIE_NAME,
+    HostedConfig,
+    LoginRateLimiter,
+    WSConnectionLimiter,
+    create_session_token,
+    verify_password,
+    verify_session_token,
+)
 from guitar_string_identifier.web.tls import ensure_self_signed_cert
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -88,14 +103,23 @@ class CalibrationApplyRequest(BaseModel):
     """Requisição para consolidar e salvar a calibração no perfil selecionado."""
 
     profile: str | None = None
+    profile_data: dict[str, Any] | None = None
     samples: list[CalibrationApplySample]
     notes_label: str = "Calibração guiada via interface web."
+
+
+class CalibrationPlanRequest(BaseModel):
+    """Requisição opcional com perfil do cliente para montar plano de calibração."""
+
+    profile: str | None = None
+    profile_data: dict[str, Any] | None = None
 
 
 class CalibrationPcmRequest(BaseModel):
     """Requisição com bloco PCM em memória para medir uma nota de calibração."""
 
     profile: str | None = None
+    profile_data: dict[str, Any] | None = None
     string: int
     fret: int
     sample_rate: int
@@ -107,6 +131,7 @@ class AutoTuneCreateRequest(BaseModel):
 
     mode: Literal["live", "dataset"] = "live"
     profile: str | None = None
+    profile_data: dict[str, Any] | None = None
 
 
 class DeviceRankRequest(BaseModel):
@@ -310,35 +335,83 @@ def _serialize_result(result: Result) -> dict[str, Any]:
     }
 
 
+def _client_ip(request: Request, trust_proxy: bool) -> str:
+    """Extrai o IP do cliente respeitando X-Forwarded-For quando atrás de proxy confiável."""
+    if trust_proxy:
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            return xff.split(",")[0].strip() or "unknown"
+    return request.client.host if request.client else "unknown"
+
+
 def create_app(
     profiles_dir: Path | str = "configs/profiles",
     dataset_dir: Path | str = "data/egfxset",
+    hosted_config: HostedConfig | None = None,
 ) -> FastAPI:
-    """Factory do aplicativo FastAPI (facilita testes isolados)."""
+    """Factory do aplicativo FastAPI (facilita testes isolados e modo hospedado)."""
+    cfg = hosted_config if hosted_config is not None else HostedConfig.from_env()
+    cfg.validate()
+
     app = FastAPI(
         title="Identificador de Corda e Casa de Guitarra",
         description="Processamento clássico de sinais (sem ML) para identificação de corda e casa.",
-        version="0.2.0",
+        version="0.3.0",
     )
 
-    store = ProfileStore(profiles_dir)
+    store: AbstractProfileStore = (
+        ClientProfileStore(profiles_dir) if cfg.hosted else DiskProfileStore(profiles_dir)
+    )
     dataset_root = Path(dataset_dir)
     autotune_sessions: dict[str, AutoTuneSession] = {}
+    login_limiter = LoginRateLimiter(
+        max_attempts=cfg.login_max_attempts,
+        window_sec=cfg.login_window_sec,
+        backoff_base_sec=cfg.login_backoff_base_sec,
+    )
+    ws_limiter = WSConnectionLimiter(max_connections=cfg.max_ws_connections)
 
     state: dict[str, str] = {"active_profile": "egfxset"}
     if not store.exists("egfxset"):
         names = store.list_profiles()
         if names:
             state["active_profile"] = names[0]
-        else:
+        elif not store.is_read_only:
             default_p = GuitarProfile(name="egfxset", description="Perfil padrão.")
             store.save(default_p)
 
-    def _get_profile(name: str | None = None) -> GuitarProfile:
+    def _require_writable_profiles() -> None:
+        if cfg.hosted or store.is_read_only:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "No modo hospedado, o servidor não grava nem apaga perfis. "
+                    "Gerencie e exporte seus perfis diretamente no navegador."
+                ),
+            )
+
+    def _require_dataset_allowed() -> None:
+        if cfg.hosted:
+            raise HTTPException(
+                status_code=403,
+                detail="Dataset EGFxSet indisponível no modo hospedado.",
+            )
+
+    def _get_profile(
+        name: str | None = None,
+        profile_data: dict[str, Any] | str | None = None,
+    ) -> GuitarProfile:
+        if profile_data is not None:
+            try:
+                return validate_client_profile(profile_data, max_bytes=cfg.max_profile_bytes)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         target = name or state["active_profile"]
         try:
             return store.load(target)
         except FileNotFoundError as exc:
+            if cfg.hosted:
+                return store.load("egfxset")
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     def _get_session(sid: str) -> AutoTuneSession:
@@ -349,12 +422,38 @@ def create_app(
             )
         return sess
 
-    # --- Frontend estático (com Cache-Control: no-cache para evitar JS/HTML desatualizado) ---
+    def _is_authenticated_cookie(cookie_val: str | None) -> bool:
+        if not cfg.auth_enabled:
+            return True
+        return verify_session_token(cookie_val, cfg.secret)
+
+    # --- Middleware: cabeçalhos de segurança, cache e autenticação HTTP ---
+    _public_paths = {"/healthz", "/login", "/static/login.css"}
+
     @app.middleware("http")
-    async def no_cache_static_middleware(request: Request, call_next: Any) -> Response:
-        """Garante que HTML/JS/CSS atualizados cheguem imediatamente ao navegador."""
+    async def security_and_auth_middleware(request: Request, call_next: Any) -> Response:
+        """Aplica autenticação por cookie (modo hospedado), cabeçalhos de segurança e no-cache."""
+        path = request.url.path
+        if cfg.auth_enabled and path not in _public_paths:
+            cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+            if not _is_authenticated_cookie(cookie_val):
+                if path == "/" and request.method == "GET":
+                    resp: Response = RedirectResponse(url="/login", status_code=303)
+                else:
+                    resp = JSONResponse(
+                        status_code=401,
+                        content={"detail": "Autenticação necessária. Acesse /login."},
+                    )
+                resp.headers["X-Content-Type-Options"] = "nosniff"
+                resp.headers["Referrer-Policy"] = "no-referrer"
+                resp.headers["Permissions-Policy"] = "microphone=(self), camera=(), geolocation=()"
+                return resp
+
         response = await call_next(request)
-        if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "microphone=(self), camera=(), geolocation=()"
+        if path in {"/", "/login"} or path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
             response.headers["Pragma"] = "no-cache"
         return response
@@ -362,16 +461,113 @@ def create_app(
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    # --- Operação & Autenticação ---
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        """Endpoint leve sem autenticação para health check do Render."""
+        return {"status": "ok"}
+
+    @app.get("/login")
+    async def login_page(request: Request) -> Response:
+        """Exibe a tela de login em pt-BR (ou redireciona para / se já autenticado)."""
+        if not cfg.auth_enabled or _is_authenticated_cookie(
+            request.cookies.get(SESSION_COOKIE_NAME)
+        ):
+            return RedirectResponse(url="/", status_code=303)
+        return FileResponse(str(STATIC_DIR / "login.html"))
+
+    @app.post("/login")
+    async def login_submit(
+        request: Request,
+        password: Annotated[str, Form()] = "",
+    ) -> Response:
+        """Valida a senha compartilhada em tempo constante e emite cookie assinado."""
+        if not cfg.auth_enabled:
+            return RedirectResponse(url="/", status_code=303)
+
+        ip = _client_ip(request, cfg.trust_proxy_headers)
+        blocked, retry_after = login_limiter.is_blocked(ip)
+        if blocked:
+            accepts_html = "text/html" in request.headers.get("accept", "")
+            if accepts_html:
+                return RedirectResponse(url="/login?error=rate_limit", status_code=303)
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": (
+                        "Muitas tentativas de login. "
+                        f"Aguarde {retry_after} segundos e tente novamente."
+                    )
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        expected_pw = cfg.password or ""
+        if not verify_password(password, expected_pw):
+            delay = login_limiter.record_failure(ip)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            accepts_html = "text/html" in request.headers.get("accept", "")
+            if accepts_html:
+                return RedirectResponse(url="/login?error=invalid", status_code=303)
+            return JSONResponse(status_code=401, content={"detail": "Senha incorreta."})
+
+        login_limiter.record_success(ip)
+        token = create_session_token(cfg.secret, ttl_sec=cfg.session_ttl_sec)
+        resp = RedirectResponse(url="/", status_code=303)
+        is_https = (
+            request.url.scheme == "https"
+            or (
+                cfg.trust_proxy_headers
+                and request.headers.get("x-forwarded-proto", "").lower() == "https"
+            )
+        )
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=cfg.session_ttl_sec,
+            httponly=True,
+            secure=cfg.cookie_secure or is_https,
+            samesite="lax",
+            path="/",
+        )
+        return resp
+
+    @app.post("/logout")
+    async def logout_submit() -> Response:
+        """Remove o cookie de sessão e volta à tela de login."""
+        resp = RedirectResponse(url="/login", status_code=303)
+        resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return resp
+
     @app.get("/")
     async def index() -> FileResponse:
         return FileResponse(str(STATIC_DIR / "index.html"))
+
+    @app.get("/api/mode")
+    async def get_mode() -> dict[str, Any]:
+        """Informa ao frontend se o app está em modo hospedado e quais limites estão ativos."""
+        return {
+            "hosted": cfg.hosted,
+            "auth_enabled": cfg.auth_enabled,
+            "storage": "browser" if cfg.hosted else "server",
+            "dataset_available": (not cfg.hosted) and (dataset_root / "Clean").exists(),
+            "limits": {
+                "max_ws_connections": cfg.max_ws_connections,
+                "max_ws_duration_sec": cfg.max_ws_duration_sec,
+                "max_ws_message_bytes": cfg.max_ws_message_bytes,
+                "max_upload_bytes": cfg.max_upload_bytes,
+                "max_profile_bytes": cfg.max_profile_bytes,
+            },
+        }
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
+            "hosted": cfg.hosted,
             "active_profile": state["active_profile"],
-            "dataset_available": (dataset_root / "Clean").exists(),
+            "dataset_available": (not cfg.hosted) and (dataset_root / "Clean").exists(),
         }
 
     # --- Perfis CRUD ---
@@ -380,7 +576,17 @@ def create_app(
         return {
             "active": state["active_profile"],
             "profiles": store.list_profiles(),
+            "read_only": store.list_profiles() if store.is_read_only else [],
         }
+
+    @app.post("/api/profiles/validate")
+    async def validate_profile_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        """Valida um perfil importado/editado no navegador com Pydantic e limite de tamanho."""
+        try:
+            prof = validate_client_profile(payload, max_bytes=cfg.max_profile_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return prof.model_dump(mode="json")
 
     @app.get("/api/profiles/{name}")
     async def get_profile(name: str) -> dict[str, Any]:
@@ -388,11 +594,13 @@ def create_app(
 
     @app.post("/api/profiles")
     async def create_or_save_profile(profile: GuitarProfile) -> dict[str, Any]:
+        _require_writable_profiles()
         store.save(profile)
         return profile.model_dump(mode="json")
 
     @app.put("/api/profiles/{name}")
     async def update_profile(name: str, profile: GuitarProfile) -> dict[str, Any]:
+        _require_writable_profiles()
         if profile.name != name:
             profile = profile.model_copy(update={"name": name})
         store.save(profile)
@@ -400,6 +608,7 @@ def create_app(
 
     @app.post("/api/profiles/{name}/activate")
     async def activate_profile(name: str) -> dict[str, Any]:
+        _require_writable_profiles()
         if not store.exists(name):
             raise HTTPException(status_code=404, detail=f"Perfil '{name}' não encontrado.")
         state["active_profile"] = name
@@ -407,6 +616,7 @@ def create_app(
 
     @app.post("/api/profiles/{name}/duplicate")
     async def duplicate_profile(name: str, req: RenameRequest) -> dict[str, Any]:
+        _require_writable_profiles()
         try:
             cloned = store.duplicate(name, req.new_name)
         except (FileNotFoundError, FileExistsError, ValueError) as exc:
@@ -415,6 +625,7 @@ def create_app(
 
     @app.post("/api/profiles/{name}/rename")
     async def rename_profile(name: str, req: RenameRequest) -> dict[str, Any]:
+        _require_writable_profiles()
         try:
             renamed = store.rename(name, req.new_name)
         except (FileNotFoundError, FileExistsError, ValueError) as exc:
@@ -425,6 +636,7 @@ def create_app(
 
     @app.delete("/api/profiles/{name}")
     async def delete_profile(name: str) -> dict[str, Any]:
+        _require_writable_profiles()
         all_names = store.list_profiles()
         if len(all_names) <= 1:
             raise HTTPException(
@@ -447,6 +659,8 @@ def create_app(
         string: int | None = None,
         fret: int | None = None,
     ) -> dict[str, Any]:
+        if cfg.hosted:
+            return {"available": False, "count": 0, "pickups": [], "files": []}
         items = list_egfxset_files(
             dataset_root,
             effect="Clean",
@@ -476,6 +690,7 @@ def create_app(
 
     @app.post("/api/analyze/dataset")
     async def analyze_dataset_file(req: DatasetAnalyzeRequest) -> dict[str, Any]:
+        _require_dataset_allowed()
         profile = _get_profile(req.profile)
         target = (dataset_root / req.rel_path).resolve()
         root_resolved = dataset_root.resolve()
@@ -487,19 +702,32 @@ def create_app(
             label_provider=EGFxSetLabelProvider(tuning=profile.instrument.tuning),
             whole_file=True,
         )
-        result = pipeline.analyze_file(target)
+        result = await asyncio.to_thread(pipeline.analyze_file, target)
         return _serialize_result(result)
+
+    async def _read_limited_upload(file: UploadFile) -> bytes:
+        raw_bytes = await file.read(cfg.max_upload_bytes + 1)
+        if len(raw_bytes) > cfg.max_upload_bytes:
+            mb = cfg.max_upload_bytes / (1024 * 1024)
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"Arquivo muito grande. O tamanho máximo permitido é {mb:.1f} MB."
+                ),
+            )
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Arquivo vazio.")
+        return raw_bytes
 
     # --- Upload de arquivo de áudio ---
     @app.post("/api/analyze/upload")
     async def analyze_upload(
         file: Annotated[UploadFile, File(...)],
         profile: Annotated[str | None, Form()] = None,
+        profile_json: Annotated[str | None, Form()] = None,
     ) -> dict[str, Any]:
-        prof = _get_profile(profile)
-        raw_bytes = await file.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail="Arquivo vazio.")
+        prof = _get_profile(profile, profile_data=profile_json)
+        raw_bytes = await _read_limited_upload(file)
 
         try:
             data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float64", always_2d=True)
@@ -519,7 +747,8 @@ def create_app(
             whole_file=True,
             reject_bad_input=True,
         )
-        results = pipeline.analyze_audio(
+        results = await asyncio.to_thread(
+            pipeline.analyze_audio,
             np.asarray(mono, dtype=np.float64),
             int(sr),
             source_path=file.filename,
@@ -532,10 +761,7 @@ def create_app(
             res.label = label_provider.get_label(Path(file.filename))
         return _serialize_result(res)
 
-    # --- Calibração guiada (existente) ---
-    @app.get("/api/calibration/plan")
-    async def calibration_plan(profile: str | None = None) -> dict[str, Any]:
-        prof = _get_profile(profile)
+    def _build_calibration_plan(prof: GuitarProfile) -> dict[str, Any]:
         steps = []
         for s in sorted(prof.instrument.tuning.keys()):
             for fret in (0, 12):
@@ -551,15 +777,29 @@ def create_app(
                     )
         return {"profile": prof.name, "steps": steps}
 
+    # --- Calibração guiada (existente) ---
+    @app.get("/api/calibration/plan")
+    async def calibration_plan(profile: str | None = None) -> dict[str, Any]:
+        prof = _get_profile(profile)
+        return _build_calibration_plan(prof)
+
+    @app.post("/api/calibration/plan")
+    async def calibration_plan_post(req: CalibrationPlanRequest) -> dict[str, Any]:
+        prof = _get_profile(req.profile, profile_data=req.profile_data)
+        return _build_calibration_plan(prof)
+
     @app.post("/api/calibration/measure-pcm")
     async def calibration_measure_pcm(req: CalibrationPcmRequest) -> dict[str, Any]:
-        prof = _get_profile(req.profile)
+        prof = _get_profile(req.profile, profile_data=req.profile_data)
         arr = np.asarray(req.samples, dtype=np.float64)
         if arr.size < 2048:
             raise HTTPException(status_code=400, detail="Áudio muito curto para calibração.")
         calibrator = GuitarCalibrator(analysis_config=prof.analysis)
-        sample_res = calibrator.measure_sample(
-            Note(audio=arr, sr=req.sample_rate), req.string, req.fret
+        sample_res = await asyncio.to_thread(
+            calibrator.measure_sample,
+            Note(audio=arr, sr=req.sample_rate),
+            req.string,
+            req.fret,
         )
         return {
             "string": sample_res.string,
@@ -585,16 +825,22 @@ def create_app(
         string: Annotated[int, Form(...)],
         fret: Annotated[int, Form(...)],
         profile: Annotated[str | None, Form()] = None,
+        profile_json: Annotated[str | None, Form()] = None,
     ) -> dict[str, Any]:
-        prof = _get_profile(profile)
-        raw_bytes = await file.read()
+        prof = _get_profile(profile, profile_data=profile_json)
+        raw_bytes = await _read_limited_upload(file)
         try:
             data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float64", always_2d=True)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Erro ao ler áudio: {exc}") from exc
         mono = np.mean(data, axis=1)
         calibrator = GuitarCalibrator(analysis_config=prof.analysis)
-        sample_res = calibrator.measure_sample(Note(audio=mono, sr=int(sr)), string, fret)
+        sample_res = await asyncio.to_thread(
+            calibrator.measure_sample,
+            Note(audio=mono, sr=int(sr)),
+            string,
+            fret,
+        )
         return {
             "string": sample_res.string,
             "fret": sample_res.fret,
@@ -615,7 +861,7 @@ def create_app(
 
     @app.post("/api/calibration/apply")
     async def calibration_apply(req: CalibrationApplyRequest) -> dict[str, Any]:
-        prof = _get_profile(req.profile)
+        prof = _get_profile(req.profile, profile_data=req.profile_data)
         calibrator = GuitarCalibrator(analysis_config=prof.analysis)
         samples = [
             CalibrationSampleResult(
@@ -640,9 +886,13 @@ def create_app(
                 detail="Nenhuma nota válida para aplicar na calibração.",
             )
         prof.calibration = report.calibration
-        store.save(prof)
+        saved_on_server = False
+        if not cfg.hosted and not store.is_read_only:
+            store.save(prof)
+            saved_on_server = True
         return {
             "profile": prof.model_dump(mode="json"),
+            "saved_on_server": saved_on_server,
             "accepted": report.accepted_count,
             "rejected": report.rejected_count,
         }
@@ -666,7 +916,12 @@ def create_app(
 
     @app.post("/api/autotune/session")
     async def autotune_create_session(req: AutoTuneCreateRequest) -> dict[str, Any]:
-        prof = _get_profile(req.profile)
+        if cfg.hosted and req.mode == "dataset":
+            raise HTTPException(
+                status_code=403,
+                detail="Auto Tuning por dataset não está disponível no modo hospedado.",
+            )
+        prof = _get_profile(req.profile, profile_data=req.profile_data)
         sess = AutoTuneSession(prof, mode=req.mode)
         autotune_sessions[sess.session_id] = sess
         return {
@@ -691,19 +946,21 @@ def create_app(
     async def autotune_step_silence(sid: str, req: AutoTuneSilenceRequest) -> dict[str, Any]:
         sess = _get_session(sid)
         arr = np.asarray(req.samples, dtype=np.float64)
-        return sess.apply_silence_step(arr, req.sample_rate)
+        return await asyncio.to_thread(sess.apply_silence_step, arr, req.sample_rate)
 
     @app.post("/api/autotune/session/{sid}/level")
     async def autotune_step_level(sid: str, req: AutoTuneLevelRequest) -> dict[str, Any]:
         sess = _get_session(sid)
         arr = np.asarray(req.samples, dtype=np.float64)
-        return sess.apply_level_step(arr)
+        return await asyncio.to_thread(sess.apply_level_step, arr)
 
     @app.post("/api/autotune/session/{sid}/tuning")
     async def autotune_step_tuning(sid: str, req: AutoTuneTuningRequest) -> dict[str, Any]:
         sess = _get_session(sid)
         arr = np.asarray(req.samples, dtype=np.float64)
-        return sess.record_tuning_string(req.string, arr, req.sample_rate)
+        return await asyncio.to_thread(
+            sess.record_tuning_string, req.string, arr, req.sample_rate
+        )
 
     @app.post("/api/autotune/session/{sid}/calibration")
     async def autotune_step_calibration(
@@ -711,11 +968,14 @@ def create_app(
     ) -> dict[str, Any]:
         sess = _get_session(sid)
         arr = np.asarray(req.samples, dtype=np.float64)
-        return sess.record_calibration_note(req.string, req.fret, arr, req.sample_rate)
+        return await asyncio.to_thread(
+            sess.record_calibration_note, req.string, req.fret, arr, req.sample_rate
+        )
 
     @app.post("/api/autotune/session/{sid}/dataset-auto")
     async def autotune_dataset_auto(sid: str, req: AutoTuneDatasetRequest) -> dict[str, Any]:
         """Executa Auto Tuning offline no dataset usando APENAS as casas de calibração."""
+        _require_dataset_allowed()
         sess = _get_session(sid)
         items = list_egfxset_files(dataset_root, effect="Clean", pickup=req.pickup)
         if not items:
@@ -814,26 +1074,59 @@ def create_app(
             if not req.new_name or not req.new_name.strip():
                 raise HTTPException(status_code=400, detail="Informe o nome do novo perfil.")
             new_name = req.new_name.strip()
-            if store.exists(new_name):
+            if not cfg.hosted and store.exists(new_name):
                 raise HTTPException(status_code=400, detail=f"Perfil '{new_name}' já existe.")
             target_profile = target_profile.model_copy(update={"name": new_name})
-            store.save(target_profile)
-            state["active_profile"] = new_name
-        else:
+
+        saved_on_server = False
+        if not cfg.hosted and not store.is_read_only:
             store.save(target_profile)
             state["active_profile"] = target_profile.name
+            saved_on_server = True
 
         autotune_sessions.pop(sid, None)
         return {
-            "active": state["active_profile"],
+            "active": target_profile.name,
+            "saved_on_server": saved_on_server,
             "profile": target_profile.model_dump(mode="json"),
         }
+
+    async def _ws_guard_and_acquire(websocket: WebSocket) -> bool:
+        """Valida cookie de sessão e reserva slot de conexão antes de aceitar o WebSocket."""
+        if cfg.auth_enabled:
+            cookie_val = websocket.cookies.get(SESSION_COOKIE_NAME)
+            if not _is_authenticated_cookie(cookie_val):
+                await websocket.close(code=4401, reason="Autenticação necessária.")
+                return False
+        if not await ws_limiter.try_acquire():
+            await websocket.accept()
+            await websocket.send_json(
+                {
+                    "type": "error",
+                    "message": (
+                        "Limite de conexões simultâneas atingido "
+                        f"({cfg.max_ws_connections}). Aguarde e tente novamente."
+                    ),
+                }
+            )
+            await websocket.close(code=4429, reason="Limite de conexões atingido.")
+            return False
+        await websocket.accept()
+        return True
+
+    def _ws_message_size(msg: dict[str, Any]) -> int:
+        if msg.get("bytes") is not None:
+            return len(msg["bytes"])
+        if msg.get("text") is not None:
+            return len(msg["text"].encode("utf-8"))
+        return 0
 
     # ==================== WEBSOCKET: AUTO TUNING AO VIVO ====================
     @app.websocket("/ws/autotune")
     async def autotune_ws(websocket: WebSocket) -> None:
         """Streaming PCM float32 para etapas sem cliques do Auto Tuning ao vivo."""
-        await websocket.accept()
+        if not await _ws_guard_and_acquire(websocket):
+            return
         session: AutoTuneSession | None = None
         sample_rate = 48000
         step_mode = "monitor"  # monitor | tuning | calibration
@@ -846,12 +1139,51 @@ def create_app(
         target_n = int(0.70 * sample_rate)
         cooldown_n = 0
         onset_db = -36.0
+        started_at = time.monotonic()
 
         try:
             while True:
-                msg = await websocket.receive()
+                remaining = cfg.max_ws_duration_sec - (time.monotonic() - started_at)
+                if remaining <= 0:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": (
+                                "Tempo máximo da sessão ao vivo atingido. "
+                                "Clique em iniciar novamente para continuar."
+                            ),
+                        }
+                    )
+                    await websocket.close(code=4408, reason="Tempo máximo excedido.")
+                    return
+
+                try:
+                    msg = await asyncio.wait_for(websocket.receive(), timeout=remaining)
+                except TimeoutError:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": (
+                                "Tempo máximo da sessão ao vivo atingido. "
+                                "Clique em iniciar novamente para continuar."
+                            ),
+                        }
+                    )
+                    await websocket.close(code=4408, reason="Tempo máximo excedido.")
+                    return
+
                 if msg.get("type") == "websocket.disconnect":
                     break
+
+                if _ws_message_size(msg) > cfg.max_ws_message_bytes:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": "Mensagem WebSocket excedeu o limite máximo permitido.",
+                        }
+                    )
+                    await websocket.close(code=1009, reason="Mensagem muito grande.")
+                    return
 
                 if "text" in msg and msg["text"]:
                     payload = json.loads(msg["text"])
@@ -918,17 +1250,25 @@ def create_app(
                     if captured_n >= target_n:
                         audio = np.concatenate(chunks)
                         if step_mode == "tuning":
-                            res = session.record_tuning_string(target_string, audio, sample_rate)
+                            res = await asyncio.to_thread(
+                                session.record_tuning_string,
+                                target_string,
+                                audio,
+                                sample_rate,
+                            )
                             await websocket.send_json({"type": "tuning_result", "data": res})
                         elif step_mode == "calibration":
-                            # Verifica se a nota tocada está próxima da f0 esperada
                             prof = session.proposed
                             exp_midi = string_fret_to_midi(
                                 target_string, target_fret, tuning=prof.instrument.tuning
                             )
                             exp_f0 = midi_to_hz(exp_midi, a4_hz=prof.instrument.a4_hz)
-                            res = session.record_calibration_note(
-                                target_string, target_fret, audio, sample_rate
+                            res = await asyncio.to_thread(
+                                session.record_calibration_note,
+                                target_string,
+                                target_fret,
+                                audio,
+                                sample_rate,
                             )
                             if res.get("f0") and abs(freq_to_cents(res["f0"], exp_f0)) > 80.0:
                                 res["accepted"] = False
@@ -943,11 +1283,14 @@ def create_app(
                         cooldown_n = int(0.45 * sample_rate)
         except WebSocketDisconnect:
             return
+        finally:
+            await ws_limiter.release()
 
     # ==================== WEBSOCKET: CAPTURA AO VIVO CONTÍNUA E PROGRESSIVA ====================
     @app.websocket("/ws/live")
     async def live_audio_ws(websocket: WebSocket) -> None:
-        await websocket.accept()
+        if not await _ws_guard_and_acquire(websocket):
+            return
         sample_rate = 48000
         profile = _get_profile(None)
         pipeline = GuitarIdentifierPipeline(profile, whole_file=True, reject_bad_input=True)
@@ -961,20 +1304,67 @@ def create_app(
 
         # Estágios progressivos (s): primeira estimativa ~0,30 s -> refina em 0,60 s -> final 0,95 s
         stage_secs = (0.30, 0.60, 0.95)
-        last_heartbeat = time.monotonic()
+        started_at = time.monotonic()
+        last_heartbeat = started_at
 
         try:
             while True:
-                message = await websocket.receive()
+                remaining = cfg.max_ws_duration_sec - (time.monotonic() - started_at)
+                if remaining <= 0:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": (
+                                "Tempo máximo de escuta contínua atingido. "
+                                "Clique em 'Iniciar escuta contínua' para reconectar."
+                            ),
+                        }
+                    )
+                    await websocket.close(code=4408, reason="Tempo máximo excedido.")
+                    return
+
+                try:
+                    message = await asyncio.wait_for(websocket.receive(), timeout=remaining)
+                except TimeoutError:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": (
+                                "Tempo máximo de escuta contínua atingido. "
+                                "Clique em 'Iniciar escuta contínua' para reconectar."
+                            ),
+                        }
+                    )
+                    await websocket.close(code=4408, reason="Tempo máximo excedido.")
+                    return
+
                 if message.get("type") == "websocket.disconnect":
                     break
+
+                if _ws_message_size(message) > cfg.max_ws_message_bytes:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": "Mensagem WebSocket excedeu o limite máximo permitido.",
+                        }
+                    )
+                    await websocket.close(code=1009, reason="Mensagem muito grande.")
+                    return
+
                 if "text" in message and message["text"]:
                     payload = json.loads(message["text"])
                     msg_type = payload.get("type")
                     if msg_type == "config":
                         sample_rate = int(payload.get("sample_rate", 48000))
                         prof_name = payload.get("profile") or state["active_profile"]
-                        profile = _get_profile(prof_name)
+                        prof_data = payload.get("profile_data")
+                        try:
+                            profile = _get_profile(prof_name, profile_data=prof_data)
+                        except HTTPException as exc:
+                            await websocket.send_json(
+                                {"type": "error", "message": str(exc.detail)}
+                            )
+                            continue
                         pipeline = GuitarIdentifierPipeline(
                             profile, whole_file=True, reject_bad_input=True
                         )
@@ -1001,8 +1391,10 @@ def create_app(
                         )
                     elif msg_type == "trigger" and capture_chunks:
                         audio = np.concatenate(capture_chunks)
-                        res = pipeline.analyze_note(
-                            Note(audio=audio, sr=sample_rate), provisional=False
+                        res = await asyncio.to_thread(
+                            pipeline.analyze_note,
+                            Note(audio=audio, sr=sample_rate),
+                            provisional=False,
                         )
                         await websocket.send_json(
                             {"type": "result", "data": _serialize_result(res)}
@@ -1077,8 +1469,10 @@ def create_app(
 
                     if sustain_ended or reached_final:
                         audio = np.concatenate(capture_chunks)
-                        res = pipeline.analyze_note(
-                            Note(audio=audio, sr=sample_rate), provisional=False
+                        res = await asyncio.to_thread(
+                            pipeline.analyze_note,
+                            Note(audio=audio, sr=sample_rate),
+                            provisional=False,
                         )
                         await websocket.send_json(
                             {"type": "result", "data": _serialize_result(res)}
@@ -1094,8 +1488,10 @@ def create_app(
                     ):
                         # Emite estimativa progressiva (confiança vai subindo conforme sustenta)
                         audio = np.concatenate(capture_chunks)
-                        res = pipeline.analyze_note(
-                            Note(audio=audio, sr=sample_rate), provisional=True
+                        res = await asyncio.to_thread(
+                            pipeline.analyze_note,
+                            Note(audio=audio, sr=sample_rate),
+                            provisional=True,
                         )
                         await websocket.send_json(
                             {"type": "result", "data": _serialize_result(res)}
@@ -1106,6 +1502,8 @@ def create_app(
 
         except WebSocketDisconnect:
             return
+        finally:
+            await ws_limiter.release()
 
     return app
 
@@ -1179,14 +1577,30 @@ def parse_server_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def run_server(argv: Sequence[str] | None = None) -> None:
     """Ponto de entrada CLI para rodar o servidor web do NotesId.
 
-    Por padrão escuta apenas em ``127.0.0.1:8000`` via HTTP (uso seguro no
-    próprio computador). Quando ``--https`` é informado, gera (ou reutiliza)
-    um certificado TLS autoassinado em ``--cert-dir`` (por padrão ``.certs/``)
-    e sobe o Uvicorn com TLS para habilitar ``https://`` e ``wss://``.
+    No modo local (padrão), escuta em ``127.0.0.1:8000`` via HTTP e aceita
+    ``--host``, ``--port``, ``--https`` e ``--cert-dir``.
+    Quando ``NOTESID_HOSTED=1`` está definido no ambiente, escuta em
+    ``0.0.0.0:$PORT`` sem TLS próprio (delegado ao proxy do Render), confia nos
+    cabeçalhos ``X-Forwarded-*`` do proxy e usa um único worker.
 
     Args:
         argv: Lista opcional de argumentos CLI (usada em testes).
     """
+    cfg = HostedConfig.from_env()
+    if cfg.hosted:
+        cfg.validate()
+        print(f"[NotesId] Modo hospedado ativo em 0.0.0.0:{cfg.port} (workers=1, TLS via proxy)")
+        uvicorn.run(
+            "guitar_string_identifier.web.app:app",
+            host="0.0.0.0",
+            port=cfg.port,
+            reload=False,
+            workers=1,
+            proxy_headers=cfg.trust_proxy_headers,
+            forwarded_allow_ips="*" if cfg.trust_proxy_headers else "127.0.0.1",
+        )
+        return
+
     args = parse_server_args(argv)
     scheme = "https" if args.https else "http"
     uvicorn_kwargs: dict[str, Any] = {

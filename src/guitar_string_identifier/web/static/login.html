@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Entrar — NotesId</title>
+  <link rel="stylesheet" href="/static/login.css" />
+</head>
+<body>
+  <main class="login-shell">
+    <section class="login-card" aria-labelledby="loginTitle">
+      <div class="login-brand">
+        <span class="login-icon" aria-hidden="true">🎸</span>
+        <div>
+          <h1 id="loginTitle">NotesId</h1>
+          <p class="login-sub">Identificador de Corda e Casa • Modo Hospedado</p>
+        </div>
+      </div>
+
+      <p class="login-desc">
+        Informe a senha de acesso compartilhada para abrir o aplicativo.
+      </p>
+
+      <div id="loginError" class="login-error" role="alert" hidden></div>
+
+      <form method="post" action="/login" class="login-form" autocomplete="off">
+        <label for="passwordInput">Senha de acesso</label>
+        <input
+          id="passwordInput"
+          name="password"
+          type="password"
+          required
+          autofocus
+          placeholder="Digite a senha"
+        />
+        <button type="submit" class="login-btn">Entrar</button>
+      </form>
+
+      <p class="login-privacy">
+        <strong>Privacidade:</strong> no modo hospedado, o áudio capturado é enviado ao
+        servidor para análise e <strong>não é armazenado</strong>. Seus perfis ficam salvos
+        apenas neste navegador.
+      </p>
+    </section>
+  </main>
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      const err = params.get("error");
+      const el = document.getElementById("loginError");
+      if (!err || !el) return;
+      if (err === "rate_limit") {
+        el.textContent = "Muitas tentativas em sequência. Aguarde um minuto e tente novamente.";
+      } else {
+        el.textContent = "Senha incorreta. Tente novamente.";
+      }
+      el.hidden = false;
+    })();
+  </script>
+</body>
+</html>
