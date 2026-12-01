@@ -37,9 +37,10 @@
 5. [Tutorial](#5-tutorial)
 6. [Calibração](#6-calibração)
 7. [Hospedagem (Render)](#7-hospedagem-render)
-8. [Perguntas frequentes e solução de problemas](#8-perguntas-frequentes-e-solução-de-problemas)
-9. [Estrutura do repositório, testes e como contribuir](#9-estrutura-do-repositório-testes-e-como-contribuir)
-10. [Dataset, créditos, citação e licença](#10-dataset-créditos-citação-e-licença)
+8. [Branches — Qual versão usar](#8-branches--qual-versão-usar)
+9. [Perguntas frequentes e solução de problemas](#9-perguntas-frequentes-e-solução-de-problemas)
+10. [Estrutura do repositório, testes e como contribuir](#10-estrutura-do-repositório-testes-e-como-contribuir)
+11. [Dataset, créditos, citação e licença](#11-dataset-créditos-citação-e-licença)
 
 ---
 
@@ -648,6 +649,9 @@ O NotesId oferece **5 formas de calibração**. Escolha a ideal para o seu caso:
 
 Quer compartilhar o NotesId com um colega sem experiência técnica para que ele teste apenas abrindo um link no Chrome? O NotesId inclui o **Modo Hospedado (`NOTESID_HOSTED=1`)**, um `Dockerfile` e um Blueprint [`render.yaml`](render.yaml) prontos para o **plano gratuito do Render** (sem terminal nem instalação para o colega).
 
+> [!IMPORTANT]
+> **Branch conectado ao Render:** O branch **`main`** é o que o Render publica (`branch: main`, `autoDeploy: true` em [`render.yaml`](render.yaml)). **Todo commit enviado para a `main` dispara automaticamente um novo deploy** no serviço hospedado (a menos que a mensagem de commit inclua `[skip render]`). Se você quiser apenas o snapshot mais simples anterior ao modo hospedado para rodar localmente, veja a [Seção 8](#8-branches--qual-versão-usar).
+
 <p align="center">
   <a href="https://render.com/deploy?repo=https://github.com/lucasrech/NotesId">
     <img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" />
@@ -689,7 +693,50 @@ Quer compartilhar o NotesId com um colega sem experiência técnica para que ele
 
 ---
 
-## 8. Perguntas frequentes e solução de problemas
+## 8. Branches — Qual versão usar
+
+| Branch | O que é | Para quem |
+|---|---|---|
+| **`main`** | Versão atual. Contém o modo local **e** o modo hospedado (Render). É a que está publicada. | Quem quer a versão mais recente, ou hospedar o sistema. |
+| **`local`** | Snapshot congelado do sistema **antes** do modo hospedado (sem login, sem `Dockerfile`, sem `render.yaml`). Também marcado com a tag `pre-hosted`. | Quem só quer rodar no próprio computador com o código mais simples. |
+
+Em linguagem simples: **o modo local da `main` funciona exatamente igual ao do branch `local`** (`uv run guitar-string-identifier` continua rodando localmente em `127.0.0.1:8000`, com perfis em disco e sem tela de login). O branch `local` (e a tag `pre-hosted`) existe como registro histórico do estado anterior — **não recebe novas funcionalidades** (apenas eventuais correções críticas), enquanto a **`main`** continua evoluindo e é a versão publicada automaticamente no Render.
+
+### Como obter cada versão
+
+**Versão mais recente (`main` — modo local + modo hospedado):**
+
+```bash
+# Ubuntu / Linux (Bash)
+git clone https://github.com/lucasrech/NotesId.git
+cd NotesId
+```
+
+```powershell
+# Windows 10/11 (PowerShell)
+git clone https://github.com/lucasrech/NotesId.git
+Set-Location NotesId
+```
+
+**Snapshot congelado apenas local (branch `local` / tag `pre-hosted`):**
+
+```bash
+# Ubuntu / Linux (Bash)
+git clone -b local https://github.com/lucasrech/NotesId.git
+cd NotesId
+# (Ou, a partir de um clone já existente: git checkout pre-hosted)
+```
+
+```powershell
+# Windows 10/11 (PowerShell)
+git clone -b local https://github.com/lucasrech/NotesId.git
+Set-Location NotesId
+# (Ou, a partir de um clone já existente: git checkout pre-hosted)
+```
+
+---
+
+## 9. Perguntas frequentes e solução de problemas
 
 - **Status continua "Parado" ou medidor não mexe?** Recarregue com `Ctrl+F5` para limpar o cache do JS, ou abra `http://localhost:8000/?debug=1` para ver o estado do `AudioContext`, taxa real e eventos do WebSocket em tempo real.
 - **Microfone bloqueado no tablet/celular ou por IP da rede?** Navegadores só liberam `getUserMedia` e `AudioWorklet` em `localhost` ou `HTTPS`. Inicie o servidor com `uv run guitar-string-identifier --host 0.0.0.0 --https` e abra `https://<ip-do-seu-pc>:8000` (veja a [Seção 5.5](#55-usar-o-celular-como-microfone-experimental)).
@@ -705,7 +752,7 @@ Quer compartilhar o NotesId com um colega sem experiência técnica para que ele
 
 ---
 
-## 9. Estrutura do repositório, testes e como contribuir
+## 10. Estrutura do repositório, testes e como contribuir
 
 ```text
 ├── Dockerfile                      # Contêiner Python 3.12 slim de produção (não-root, hospedado)
@@ -741,7 +788,7 @@ Contribuições são bem-vindas — veja [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ---
 
-## 10. Dataset, créditos, citação e licença
+## 11. Dataset, créditos, citação e licença
 
 - **Dataset:** **EGFxSet** — Zenodo registro 7044411 ([https://zenodo.org/record/7044411](https://zenodo.org/record/7044411)) | Site: [https://egfxset.github.io](https://egfxset.github.io).
 - **Citação:** Pedroza, H., Meza, G., & Roman, I. R. (2022). *EGFxSet: Electric guitar tones processed through real effects of distortion, modulation, delay and reverb*. Zenodo. DOI: `10.5281/zenodo.7044411`.
