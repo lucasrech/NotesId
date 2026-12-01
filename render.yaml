@@ -1,0 +1,28 @@
+# Blueprint oficial do Render para o NotesId (modo hospedado)
+# Documentação: https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: notesid
+    runtime: docker
+    plan: free
+    region: virginia # Região do Render mais próxima do Brasil (US East)
+    branch: main
+    autoDeploy: true
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    envVars:
+      - key: NOTESID_HOSTED
+        value: "1"
+      # Defina a senha compartilhada manualmente no painel do Render (nunca no Git)
+      - key: NOTESID_PASSWORD
+        sync: false
+      # Chave HMAC gerada automaticamente pelo Render para assinar cookies de sessão
+      - key: NOTESID_SECRET
+        generateValue: true
+      - key: NOTESID_MAX_WS_CONNECTIONS
+        value: "4"
+      - key: NOTESID_MAX_WS_DURATION_SEC
+        value: "900"
+      - key: NOTESID_MAX_UPLOAD_BYTES
+        value: "10485760"

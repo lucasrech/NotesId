@@ -1,0 +1,45 @@
+# Git e metadados locais
+.git/
+.gitignore
+.github/
+
+# Ambientes virtuais e caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Dataset grande, áudios e sandbox local (nunca entram na imagem)
+data/
+local_sim/
+*.wav
+*.flac
+*.ogg
+*.mp3
+*.aiff
+*.zip
+*.tar.gz
+
+# Certificados e segredos locais
+.certs/
+.env
+.env.*
+*.pem
+*.key
+*.crt
+
+# Documentação pesada, testes e scripts offline desnecessários em produção
+docs/
+tests/
+scripts/
+README.pt-BR.md
+CONTRIBUTING.md
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
