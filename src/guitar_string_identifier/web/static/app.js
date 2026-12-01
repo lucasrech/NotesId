@@ -14,7 +14,14 @@
  */
 "use strict";
 
+const HOSTED_STORAGE_KEY = "notesid_profiles_v1";
+const WAKE_MAX_MS = 90_000;
+
 const state = {
+  hosted: false,
+  authEnabled: false,
+  limits: {},
+  serverDefaultProfile: null,
   activeProfile: "egfxset",
   editingProfile: null,
   profiles: [],
@@ -63,17 +70,164 @@ const state = {
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
-async function api(url, opts = {}) {
-  const res = await fetch(url, opts);
-  if (!res.ok) {
-    let detail = res.statusText;
-    try {
-      const body = await res.json();
-      detail = body.detail || JSON.stringify(body);
-    } catch (_) {}
-    throw new Error(detail);
+function setWakingBanner(visible, message = null) {
+  const banner = $("#wakingBanner");
+  if (!banner) return;
+  banner.classList.toggle("hidden", !visible);
+  if (message && $("#wakingBannerText")) {
+    $("#wakingBannerText").textContent = message;
   }
-  return res.json();
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForServerAwake(onStatus = null, maxMs = WAKE_MAX_MS) {
+  const started = Date.now();
+  let attempt = 0;
+  let delay = 1500;
+  while (Date.now() - started < maxMs) {
+    attempt += 1;
+    try {
+      const res = await fetch("/healthz", { cache: "no-store" });
+      if (res.ok) {
+        setWakingBanner(false);
+        return true;
+      }
+    } catch (_) {}
+    const msg = `Acordando o servidor… isso pode levar cerca de 1 minuto (tentativa ${attempt}).`;
+    setWakingBanner(true, msg);
+    if (onStatus) onStatus(msg);
+    await sleepMs(delay);
+    delay = Math.min(delay + 1000, 5000);
+  }
+  setWakingBanner(false);
+  throw new Error(
+    "O servidor não respondeu dentro do tempo limite (~1,5 min). Recarregue a página e tente novamente."
+  );
+}
+
+async function api(url, opts = {}) {
+  const started = Date.now();
+  let attempt = 0;
+  let delay = 1500;
+
+  while (true) {
+    attempt += 1;
+    let res = null;
+    let netErr = null;
+    try {
+      res = await fetch(url, opts);
+    } catch (err) {
+      netErr = err;
+    }
+
+    const isWakingStatus = res && (res.status === 502 || res.status === 503 || res.status === 504);
+    if (netErr || isWakingStatus) {
+      if (Date.now() - started >= WAKE_MAX_MS) {
+        setWakingBanner(false);
+        throw new Error(
+          "O servidor não respondeu a tempo (pode estar acordando). Tente novamente em instantes."
+        );
+      }
+      setWakingBanner(
+        true,
+        `Acordando o servidor… isso pode levar cerca de 1 minuto (tentativa ${attempt}).`
+      );
+      await sleepMs(delay);
+      delay = Math.min(delay + 1000, 5000);
+      continue;
+    }
+
+    setWakingBanner(false);
+    if (res.status === 401) {
+      window.location.href = "/login";
+      throw new Error("Sessão expirada. Redirecionando para o login...");
+    }
+    if (!res.ok) {
+      let detail = res.statusText;
+      try {
+        const body = await res.json();
+        detail = body.detail || JSON.stringify(body);
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    return res.json();
+  }
+}
+
+/* ==================== CLIENT PROFILE STORE (MODO HOSPEDADO) ==================== */
+function readClientStore() {
+  try {
+    const raw = window.localStorage.getItem(HOSTED_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.version === 1 && parsed.profiles && typeof parsed.profiles === "object") {
+        return parsed;
+      }
+    }
+  } catch (_) {}
+  return { version: 1, active: "egfxset", profiles: {} };
+}
+
+function writeClientStore(storeObj) {
+  window.localStorage.setItem(
+    HOSTED_STORAGE_KEY,
+    JSON.stringify({
+      version: 1,
+      active: storeObj.active || "egfxset",
+      profiles: storeObj.profiles || {},
+    })
+  );
+}
+
+function getClientProfile(name) {
+  if (name === "egfxset" && state.serverDefaultProfile) {
+    return JSON.parse(JSON.stringify(state.serverDefaultProfile));
+  }
+  const storeObj = readClientStore();
+  if (storeObj.profiles[name]) {
+    return JSON.parse(JSON.stringify(storeObj.profiles[name]));
+  }
+  return state.serverDefaultProfile ? JSON.parse(JSON.stringify(state.serverDefaultProfile)) : null;
+}
+
+function getActiveProfileObject() {
+  if (state.hosted) {
+    return getClientProfile(state.activeProfile);
+  }
+  return state.editingProfile && state.editingProfile.name === state.activeProfile
+    ? state.editingProfile
+    : null;
+}
+
+function saveClientProfile(profileObj, setActive = false) {
+  const name = (profileObj.name || "").trim();
+  if (!name || name === "egfxset") {
+    throw new Error("O perfil padrão 'egfxset' é somente leitura no modo hospedado. Salve com outro nome.");
+  }
+  const storeObj = readClientStore();
+  storeObj.profiles[name] = profileObj;
+  if (setActive) storeObj.active = name;
+  writeClientStore(storeObj);
+}
+
+function exportProfileJson(profileObj) {
+  if (!profileObj) {
+    alert("Nenhum perfil carregado para exportar.");
+    return;
+  }
+  const blob = new Blob([JSON.stringify(profileObj, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const safeName = (profileObj.name || "perfil").replace(/[^a-zA-Z0-9._-]/g, "_");
+  a.href = url;
+  a.download = `${safeName}.notesid-profile.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 /* ==================== HELPER: AUDIOWORKLET CAPTURE ==================== */
@@ -522,6 +676,10 @@ async function uploadAndAnalyze(file) {
   const fd = new FormData();
   fd.append("file", file);
   fd.append("profile", state.activeProfile);
+  if (state.hosted) {
+    const activeObj = getActiveProfileObject();
+    if (activeObj) fd.append("profile_json", JSON.stringify(activeObj));
+  }
   try {
     const res = await api("/api/analyze/upload", { method: "POST", body: fd });
     renderResult(res);
@@ -760,6 +918,11 @@ async function toggleLiveCapture() {
     setLiveState("connecting", "Conectando ao servidor...");
     startLiveMeterLoop();
 
+    // No modo hospedado, garante que o servidor acordou (cold start) antes de abrir o WebSocket
+    if (state.hosted) {
+      await waitForServerAwake((msg) => setLiveState("connecting", msg));
+    }
+
     // Passo 2: abre WebSocket e registra TODOS os handlers sincronamente (sem await no meio)
     const wsProto = location.protocol === "https:" ? "wss" : "ws";
     const wsUrl = `${wsProto}://${location.host}/ws/live`;
@@ -770,13 +933,16 @@ async function toggleLiveCapture() {
 
     ws.onopen = () => {
       liveDebugLog(`WS aberto: ${wsUrl}`);
-      ws.send(
-        JSON.stringify({
-          type: "config",
-          sample_rate: cap.sampleRate,
-          profile: state.activeProfile,
-        })
-      );
+      const cfgMsg = {
+        type: "config",
+        sample_rate: cap.sampleRate,
+        profile: state.activeProfile,
+      };
+      if (state.hosted) {
+        const activeObj = getActiveProfileObject();
+        if (activeObj) cfgMsg.profile_data = activeObj;
+      }
+      ws.send(JSON.stringify(cfgMsg));
     };
 
     ws.onmessage = (ev) => {
@@ -903,6 +1069,34 @@ function renderModePills() {
 }
 
 async function loadProfilesList(selectName = null) {
+  if (state.hosted) {
+    if (!state.serverDefaultProfile) {
+      state.serverDefaultProfile = await api("/api/profiles/egfxset");
+    }
+    const storeObj = readClientStore();
+    const userNames = Object.keys(storeObj.profiles).sort();
+    const allNames = ["egfxset", ...userNames.filter((n) => n !== "egfxset")];
+    const active = allNames.includes(storeObj.active) ? storeObj.active : "egfxset";
+    state.activeProfile = active;
+    state.profiles = allNames;
+
+    $("#activeProfileBadge").textContent = active;
+    const sel = $("#profileSelect");
+    sel.innerHTML = "";
+    allNames.forEach((name) => {
+      const opt = document.createElement("option");
+      opt.value = name;
+      const roTag = name === "egfxset" ? " [padrão]" : "";
+      opt.textContent = name === active ? `${name}${roTag} (ativo)` : `${name}${roTag}`;
+      sel.appendChild(opt);
+    });
+
+    const toLoad = selectName && allNames.includes(selectName) ? selectName : active;
+    sel.value = toLoad;
+    await loadProfileIntoForm(toLoad);
+    return;
+  }
+
   const data = await api("/api/profiles");
   state.activeProfile = data.active;
   state.profiles = data.profiles;
@@ -923,7 +1117,9 @@ async function loadProfilesList(selectName = null) {
 }
 
 async function loadProfileIntoForm(name) {
-  const prof = await api(`/api/profiles/${encodeURIComponent(name)}`);
+  const prof = state.hosted
+    ? getClientProfile(name)
+    : await api(`/api/profiles/${encodeURIComponent(name)}`);
   state.editingProfile = prof;
 
   const isCal = prof.calibration && Object.keys(prof.calibration.b0_by_string || {}).length >= 6;
@@ -1090,6 +1286,27 @@ function initConfigEvents() {
     e.preventDefault();
     try {
       const updated = collectProfileFromForm();
+      if (state.hosted) {
+        if (updated.name === "egfxset") {
+          const newName = prompt(
+            "No modo hospedado, o perfil padrão 'egfxset' é somente leitura. Salvar alterações como novo perfil:",
+            "minha_guitarra"
+          );
+          if (!newName || !newName.trim() || newName.trim() === "egfxset") return;
+          updated.name = newName.trim();
+        }
+        const validated = await api("/api/profiles/validate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(updated),
+        });
+        saveClientProfile(validated, true);
+        $("#cfgSaveFeedback").textContent = "Perfil salvo neste navegador!";
+        setTimeout(() => ($("#cfgSaveFeedback").textContent = ""), 2500);
+        await loadProfilesList(validated.name);
+        return;
+      }
+
       await api(`/api/profiles/${encodeURIComponent(updated.name)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -1105,6 +1322,13 @@ function initConfigEvents() {
 
   $("#btnActivateProfile").addEventListener("click", async () => {
     const name = $("#profileSelect").value;
+    if (state.hosted) {
+      const storeObj = readClientStore();
+      storeObj.active = name;
+      writeClientStore(storeObj);
+      await loadProfilesList(name);
+      return;
+    }
     await api(`/api/profiles/${encodeURIComponent(name)}/activate`, { method: "POST" });
     await loadProfilesList(name);
   });
@@ -1112,13 +1336,28 @@ function initConfigEvents() {
   $("#btnNewProfile").addEventListener("click", async () => {
     const name = prompt("Nome do novo perfil (sem espaços ou barras):");
     if (!name) return;
+    const cleanName = name.trim();
     try {
+      if (state.hosted) {
+        if (cleanName === "egfxset") {
+          alert("O nome 'egfxset' é reservado ao perfil padrão somente leitura.");
+          return;
+        }
+        const validated = await api("/api/profiles/validate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: cleanName, description: "Novo perfil de guitarra." }),
+        });
+        saveClientProfile(validated, true);
+        await loadProfilesList(cleanName);
+        return;
+      }
       await api("/api/profiles", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name.trim(), description: "Novo perfil de guitarra." }),
+        body: JSON.stringify({ name: cleanName, description: "Novo perfil de guitarra." }),
       });
-      await loadProfilesList(name.trim());
+      await loadProfilesList(cleanName);
     } catch (err) {
       alert(`Erro ao criar perfil: ${err.message}`);
     }
@@ -1128,13 +1367,30 @@ function initConfigEvents() {
     const src = $("#profileSelect").value;
     const dst = prompt(`Duplicar '${src}' como:`, `${src}_copia`);
     if (!dst) return;
+    const cleanDst = dst.trim();
     try {
+      if (state.hosted) {
+        if (cleanDst === "egfxset") {
+          alert("O nome 'egfxset' é reservado ao perfil padrão somente leitura.");
+          return;
+        }
+        const base = getClientProfile(src);
+        base.name = cleanDst;
+        const validated = await api("/api/profiles/validate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(base),
+        });
+        saveClientProfile(validated, false);
+        await loadProfilesList(cleanDst);
+        return;
+      }
       await api(`/api/profiles/${encodeURIComponent(src)}/duplicate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ new_name: dst.trim() }),
+        body: JSON.stringify({ new_name: cleanDst }),
       });
-      await loadProfilesList(dst.trim());
+      await loadProfilesList(cleanDst);
     } catch (err) {
       alert(`Erro ao duplicar: ${err.message}`);
     }
@@ -1142,15 +1398,41 @@ function initConfigEvents() {
 
   $("#btnRenameProfile").addEventListener("click", async () => {
     const src = $("#profileSelect").value;
+    if (state.hosted && src === "egfxset") {
+      alert("O perfil padrão 'egfxset' é somente leitura. Use 'Duplicar' para criar sua cópia.");
+      return;
+    }
     const dst = prompt(`Renomear '${src}' para:`, src);
     if (!dst || dst.trim() === src) return;
+    const cleanDst = dst.trim();
     try {
+      if (state.hosted) {
+        if (cleanDst === "egfxset") {
+          alert("O nome 'egfxset' é reservado ao perfil padrão somente leitura.");
+          return;
+        }
+        const storeObj = readClientStore();
+        const existing = storeObj.profiles[src];
+        if (!existing) return;
+        existing.name = cleanDst;
+        const validated = await api("/api/profiles/validate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(existing),
+        });
+        delete storeObj.profiles[src];
+        storeObj.profiles[cleanDst] = validated;
+        if (storeObj.active === src) storeObj.active = cleanDst;
+        writeClientStore(storeObj);
+        await loadProfilesList(cleanDst);
+        return;
+      }
       await api(`/api/profiles/${encodeURIComponent(src)}/rename`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ new_name: dst.trim() }),
+        body: JSON.stringify({ new_name: cleanDst }),
       });
-      await loadProfilesList(dst.trim());
+      await loadProfilesList(cleanDst);
     } catch (err) {
       alert(`Erro ao renomear: ${err.message}`);
     }
@@ -1158,19 +1440,91 @@ function initConfigEvents() {
 
   $("#btnDeleteProfile").addEventListener("click", async () => {
     const src = $("#profileSelect").value;
+    if (state.hosted && src === "egfxset") {
+      alert("O perfil padrão 'egfxset' é somente leitura e não pode ser excluído.");
+      return;
+    }
     if (!confirm(`Excluir permanentemente o perfil '${src}'?`)) return;
     try {
+      if (state.hosted) {
+        const storeObj = readClientStore();
+        delete storeObj.profiles[src];
+        if (storeObj.active === src) storeObj.active = "egfxset";
+        writeClientStore(storeObj);
+        await loadProfilesList();
+        return;
+      }
       await api(`/api/profiles/${encodeURIComponent(src)}`, { method: "DELETE" });
       await loadProfilesList();
     } catch (err) {
       alert(`Erro ao excluir: ${err.message}`);
     }
   });
+
+  $("#btnExportProfile").addEventListener("click", () => {
+    exportProfileJson(state.editingProfile || getActiveProfileObject());
+  });
+
+  const quickExpBtn = $("#btnQuickExportProfile");
+  if (quickExpBtn) {
+    quickExpBtn.addEventListener("click", () => {
+      exportProfileJson(getActiveProfileObject() || state.editingProfile);
+    });
+  }
+
+  $("#btnImportProfile").addEventListener("click", () => {
+    $("#importProfileInput").click();
+  });
+
+  $("#importProfileInput").addEventListener("change", async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    ev.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const validated = await api("/api/profiles/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(parsed),
+      });
+      if (state.hosted) {
+        if (validated.name === "egfxset") {
+          validated.name = "egfxset_importado";
+        }
+        saveClientProfile(validated, true);
+        await loadProfilesList(validated.name);
+        alert(`Perfil '${validated.name}' importado e salvo neste navegador!`);
+      } else {
+        await api("/api/profiles", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(validated),
+        });
+        await loadProfilesList(validated.name);
+        alert(`Perfil '${validated.name}' importado com sucesso!`);
+      }
+    } catch (err) {
+      alert(`Erro ao importar perfil: ${err.message}`);
+    }
+  });
 }
 
 /* ==================== CALIBRAÇÃO GUIADA (ABA 3) ==================== */
 async function loadCalibrationPlan() {
-  const data = await api(`/api/calibration/plan?profile=${encodeURIComponent(state.activeProfile)}`);
+  let data;
+  if (state.hosted) {
+    data = await api("/api/calibration/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        profile: state.activeProfile,
+        profile_data: getActiveProfileObject(),
+      }),
+    });
+  } else {
+    data = await api(`/api/calibration/plan?profile=${encodeURIComponent(state.activeProfile)}`);
+  }
   state.calibration.steps = data.steps || [];
   renderCalibrationTable();
 }
@@ -1240,6 +1594,7 @@ async function recordCalibrationNote(key, btn) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         profile: state.activeProfile,
+        profile_data: state.hosted ? getActiveProfileObject() : null,
         string,
         fret,
         sample_rate: rec.sampleRate,
@@ -1262,6 +1617,10 @@ async function uploadCalibrationNote(key, file) {
   fd.append("string", sStr);
   fd.append("fret", fStr);
   fd.append("profile", state.activeProfile);
+  if (state.hosted) {
+    const activeObj = getActiveProfileObject();
+    if (activeObj) fd.append("profile_json", JSON.stringify(activeObj));
+  }
   try {
     const res = await api("/api/calibration/measure-upload", { method: "POST", body: fd });
     state.calibration.results[key] = res;
@@ -1279,14 +1638,23 @@ async function applyCalibration() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         profile: state.activeProfile,
+        profile_data: state.hosted ? getActiveProfileObject() : null,
         samples,
         notes_label: `Calibração guiada via interface web (${samples.filter((s) => s.accepted).length} notas aceitas).`,
       }),
     });
+    let targetName = state.activeProfile;
+    if (state.hosted && resp.profile) {
+      if (resp.profile.name === "egfxset") {
+        resp.profile.name = "egfxset_calibrado";
+      }
+      targetName = resp.profile.name;
+      saveClientProfile(resp.profile, true);
+    }
     const fb = $("#calFeedback");
-    fb.textContent = `Calibração aplicada ao perfil '${state.activeProfile}' (${resp.accepted} aceitas, ${resp.rejected} rejeitadas).`;
+    fb.textContent = `Calibração aplicada ao perfil '${targetName}' (${resp.accepted} aceitas, ${resp.rejected} rejeitadas).`;
     fb.classList.remove("hidden");
-    await loadProfilesList(state.activeProfile);
+    await loadProfilesList(targetName);
   } catch (err) {
     alert(`Erro ao aplicar calibração: ${err.message}`);
   }
@@ -1390,7 +1758,11 @@ async function handleAutoTuneStep1Next() {
   const created = await api("/api/autotune/session", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode, profile: state.activeProfile }),
+    body: JSON.stringify({
+      mode,
+      profile: state.activeProfile,
+      profile_data: state.hosted ? getActiveProfileObject() : null,
+    }),
   });
   state.autotune.sessionId = created.session_id;
 
@@ -1752,14 +2124,26 @@ function initAutoTuneWizard() {
 
   $("#btnAtApplyActive").addEventListener("click", async () => {
     try {
-      await api(`/api/autotune/session/${state.autotune.sessionId}/apply`, {
+      const resp = await api(`/api/autotune/session/${state.autotune.sessionId}/apply`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "apply_active" }),
       });
+      let targetName = resp.active || state.activeProfile;
+      if (state.hosted && resp.profile) {
+        if (resp.profile.name === "egfxset") {
+          resp.profile.name = "egfxset_autotune";
+        }
+        targetName = resp.profile.name;
+        saveClientProfile(resp.profile, true);
+      }
       closeAutoTuneModal();
-      await loadProfilesList();
-      alert("Proposta aplicada ao perfil ativo com sucesso!");
+      await loadProfilesList(targetName);
+      alert(
+        state.hosted
+          ? `Proposta aplicada e salva neste navegador como '${targetName}'!`
+          : "Proposta aplicada ao perfil ativo com sucesso!"
+      );
     } catch (err) {
       alert(`Erro ao aplicar: ${err.message}`);
     }
@@ -1768,15 +2152,27 @@ function initAutoTuneWizard() {
   $("#btnAtSaveAsNew").addEventListener("click", async () => {
     const newName = prompt("Nome do novo perfil (sem espaços/barras):", `${state.activeProfile}_autotune`);
     if (!newName) return;
+    const cleanName = newName.trim();
+    if (state.hosted && cleanName === "egfxset") {
+      alert("O nome 'egfxset' é reservado ao perfil padrão somente leitura.");
+      return;
+    }
     try {
-      await api(`/api/autotune/session/${state.autotune.sessionId}/apply`, {
+      const resp = await api(`/api/autotune/session/${state.autotune.sessionId}/apply`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "save_as_new", new_name: newName.trim() }),
+        body: JSON.stringify({ action: "save_as_new", new_name: cleanName }),
       });
+      if (state.hosted && resp.profile) {
+        saveClientProfile(resp.profile, true);
+      }
       closeAutoTuneModal();
-      await loadProfilesList(newName.trim());
-      alert(`Novo perfil '${newName.trim()}' criado e ativado!`);
+      await loadProfilesList(cleanName);
+      alert(
+        state.hosted
+          ? `Novo perfil '${cleanName}' salvo neste navegador e ativado!`
+          : `Novo perfil '${cleanName}' criado e ativado!`
+      );
     } catch (err) {
       alert(`Erro ao salvar novo perfil: ${err.message}`);
     }
@@ -1809,7 +2205,36 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   $("#btnApplyCalibration").addEventListener("click", applyCalibration);
 
+  try {
+    const modeInfo = await api("/api/mode");
+    state.hosted = Boolean(modeInfo.hosted);
+    state.authEnabled = Boolean(modeInfo.auth_enabled);
+    state.limits = modeInfo.limits || {};
+  } catch (_) {
+    state.hosted = false;
+  }
+
+  if (state.hosted) {
+    $("#hostedBanner").classList.remove("hidden");
+    if (state.authEnabled && $("#logoutForm")) {
+      $("#logoutForm").classList.remove("hidden");
+    }
+    if ($("#datasetSection")) $("#datasetSection").classList.add("hidden");
+    if ($("#hostedDatasetNotice")) $("#hostedDatasetNotice").classList.remove("hidden");
+    if ($("#atModeDatasetCard")) $("#atModeDatasetCard").classList.add("hidden");
+    if ($("#profileStorageHint")) {
+      $("#profileStorageHint").innerHTML =
+        "Salvos localmente <strong>neste navegador</strong> (<code>localStorage</code>) • <code>egfxset</code> é somente leitura";
+    }
+    const gtDet = $("#gtDetails");
+    if (gtDet) {
+      gtDet.textContent = "Use o modo Ao vivo, envie um arquivo de áudio ou rode o Auto Tuning.";
+    }
+  }
+
   await loadProfilesList();
-  await loadDatasetFiles();
+  if (!state.hosted) {
+    await loadDatasetFiles();
+  }
   drawSpectrum(null, []);
 });

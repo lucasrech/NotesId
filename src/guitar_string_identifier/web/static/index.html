@@ -41,6 +41,32 @@
   </header>
 
   <main class="container">
+    <!-- Banner de servidor acordando (plano gratuito / cold start) -->
+    <div class="waking-banner hidden" id="wakingBanner" role="status" aria-live="polite">
+      <span class="waking-spinner" aria-hidden="true"></span>
+      <span id="wakingBannerText">Acordando o servidor… isso pode levar cerca de 1 minuto.</span>
+    </div>
+
+    <!-- Aviso de privacidade e armazenamento local do modo hospedado -->
+    <div class="hosted-banner hidden" id="hostedBanner">
+      <div class="hosted-banner-text">
+        <strong>Modo hospedado (Hosted mode):</strong>
+        Neste modo, o áudio é enviado ao servidor para análise e <strong>não é armazenado</strong>.
+        <span class="muted">Audio is sent to the server for analysis and is not stored.</span>
+      </div>
+      <div class="hosted-banner-actions">
+        <span class="hosted-storage-pill" title="Seus perfis ficam salvos apenas no localStorage deste navegador">
+          💾 Perfil salvo neste navegador
+        </span>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnQuickExportProfile">
+          Exportar perfil
+        </button>
+        <form method="post" action="/logout" id="logoutForm" class="hidden" style="display:inline">
+          <button type="submit" class="btn btn-ghost btn-sm">Sair</button>
+        </form>
+      </div>
+    </div>
+
     <!-- ==================== ABA 1: IDENTIFICAR ==================== -->
     <section id="tab-identify" class="tab-panel active">
       <!-- Alerta de entrada ruim (acorde / clipping) -->
@@ -101,46 +127,53 @@
               <span class="hint">WAV, FLAC, OGG, AIFF • Modo de nota isolada</span>
             </div>
 
-            <div class="divider"><span>ou navegue no dataset EGFxSet local</span></div>
-
-            <div class="dataset-controls">
-              <div class="filter-row">
-                <label>
-                  Captador
-                  <select id="filterPickup">
-                    <option value="">Todos</option>
-                  </select>
-                </label>
-                <label>
-                  Corda
-                  <select id="filterString">
-                    <option value="">Todas</option>
-                    <option value="1">1 (E4)</option>
-                    <option value="2">2 (B3)</option>
-                    <option value="3">3 (G3)</option>
-                    <option value="4">4 (D3)</option>
-                    <option value="5">5 (A2)</option>
-                    <option value="6">6 (E2)</option>
-                  </select>
-                </label>
-                <label>
-                  Casa
-                  <input type="number" id="filterFret" min="0" max="22" placeholder="0–22" />
-                </label>
-              </div>
-              <div class="quick-actions">
-                <button type="button" class="btn btn-secondary btn-sm" id="btnShowC4">
-                  Destaque: 5 posições do Dó4 (C4)
-                </button>
-                <button type="button" class="btn btn-ghost btn-sm" id="btnClearFilters">
-                  Limpar filtros
-                </button>
-                <span class="dataset-count" id="datasetCount"></span>
-              </div>
+            <div id="hostedDatasetNotice" class="info-banner hidden" style="margin-top: 12px">
+              No modo hospedado, o dataset EGFxSet não fica armazenado no servidor.
+              Use <strong>Ao vivo (placa de captura / microfone)</strong> ou envie um arquivo WAV/FLAC/OGG acima.
             </div>
 
-            <div class="dataset-list" id="datasetList">
-              <p class="muted">Carregando lista do dataset...</p>
+            <div id="datasetSection">
+              <div class="divider"><span>ou navegue no dataset EGFxSet local</span></div>
+
+              <div class="dataset-controls">
+                <div class="filter-row">
+                  <label>
+                    Captador
+                    <select id="filterPickup">
+                      <option value="">Todos</option>
+                    </select>
+                  </label>
+                  <label>
+                    Corda
+                    <select id="filterString">
+                      <option value="">Todas</option>
+                      <option value="1">1 (E4)</option>
+                      <option value="2">2 (B3)</option>
+                      <option value="3">3 (G3)</option>
+                      <option value="4">4 (D3)</option>
+                      <option value="5">5 (A2)</option>
+                      <option value="6">6 (E2)</option>
+                    </select>
+                  </label>
+                  <label>
+                    Casa
+                    <input type="number" id="filterFret" min="0" max="22" placeholder="0–22" />
+                  </label>
+                </div>
+                <div class="quick-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnShowC4">
+                    Destaque: 5 posições do Dó4 (C4)
+                  </button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btnClearFilters">
+                    Limpar filtros
+                  </button>
+                  <span class="dataset-count" id="datasetCount"></span>
+                </div>
+              </div>
+
+              <div class="dataset-list" id="datasetList">
+                <p class="muted">Carregando lista do dataset...</p>
+              </div>
             </div>
           </div>
 
@@ -281,7 +314,7 @@
             <button type="button" class="btn btn-autotune btn-sm" id="btnOpenAutoTuneConfig">
               ⚡ Auto Tuning
             </button>
-            <span class="hint">Salvos em <code>configs/profiles/&lt;nome&gt;.yaml</code></span>
+            <span class="hint" id="profileStorageHint">Salvos em <code>configs/profiles/&lt;nome&gt;.yaml</code></span>
           </div>
         </div>
 
@@ -292,6 +325,9 @@
           <button type="button" class="btn btn-secondary" id="btnDuplicateProfile">Duplicar</button>
           <button type="button" class="btn btn-secondary" id="btnRenameProfile">Renomear</button>
           <button type="button" class="btn btn-danger" id="btnDeleteProfile">Excluir</button>
+          <button type="button" class="btn btn-secondary" id="btnExportProfile" title="Baixar backup do perfil em JSON">Exportar</button>
+          <button type="button" class="btn btn-secondary" id="btnImportProfile" title="Importar perfil JSON salvo anteriormente">Importar</button>
+          <input type="file" id="importProfileInput" accept=".json,application/json" hidden />
         </div>
 
         <div class="form-group" style="margin-top: 12px">
@@ -592,7 +628,7 @@
                 <p class="hint">Detecta placa, taxa real, ruído, ronco 60 Hz, nível, afinação e B₀ com sua guitarra.</p>
               </div>
             </label>
-            <label class="mode-card">
+            <label class="mode-card" id="atModeDatasetCard">
               <input type="radio" name="atMode" value="dataset" />
               <div>
                 <strong>Arquivo / Dataset (EGFxSet)</strong>
